@@ -1,0 +1,56 @@
+---
+# Contrôles de sécurité de la chaîne logicielle : Trivy (dépendances) et Semgrep CE (code).
+# Source : HebergHub/infra (`.forgejo/workflows/securite.yml` et `.forgejo/securite/trivy_kev.py`),
+# copiée telle quelle dans les autres dépôts par `scripts/forges/poser-securite.sh` : modifier la source, puis reposer.
+# Bloque : vulnérabilité corrigée et critique ou au catalogue KEV (Trivy) ; nouveau constat Semgrep de gravité ERROR sur une PR.
+# Exceptions Trivy : `.trivyignore` à la racine (une CVE par ligne, avec `exp:AAAA-MM-JJ` et un commentaire).
+name: securite
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  trivy:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+      - name: Installer Trivy (binaire officiel, somme contrôlée)
+        run: |
+          curl -sSfL -o /tmp/trivy.tgz https://github.com/aquasecurity/trivy/releases/download/v0.76.2/trivy_0.76.2_Linux-64bit.tar.gz
+          echo "bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf  /tmp/trivy.tgz" | sha256sum -c -
+          tar -xzf /tmp/trivy.tgz -C /usr/local/bin trivy
+          trivy --version
+      - name: Trivy (fichiers de dépendances du dépôt)
+        run: trivy fs --quiet --scanners vuln --format json --output /tmp/trivy.json .
+      - name: Bloquer une vulnérabilité KEV ou critique corrigée
+        run: python3 .forgejo/securite/trivy_kev.py /tmp/trivy.json
+
+  semgrep:
+    runs-on: docker
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Installer Semgrep CE
+        run: |
+          apt-get update -qq && apt-get install -y -qq python3-venv
+          python3 -m venv /tmp/sg
+          /tmp/sg/bin/pip install -q semgrep==1.187.0
+      - name: Semgrep (bloquant sur les nouveaux constats ERROR d'une PR, relevé sinon)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ -n "$BASE_REF" ]; then
+            git fetch -q origin "$BASE_REF"
+            base=$(git merge-base FETCH_HEAD HEAD)
+            /tmp/sg/bin/semgrep scan --metrics=off --config p/default --baseline-commit "$base" --severity ERROR --error
+          else
+            /tmp/sg/bin/semgrep scan --metrics=off --config p/default
+          fi
